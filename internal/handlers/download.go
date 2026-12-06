@@ -49,12 +49,13 @@ func (h *DownloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, h.t(r, "download.missing_md5"), http.StatusBadRequest)
 		return
 	}
-	// The file CDN (booksdl.lc) blocks datacenter IPs. Resolve a signed file
-	// URL here — LibGen's get.php first, IPFS gateways when the mirror is
-	// down — and send the browser there, so the download uses the reader's
-	// residential IP instead of the Cleat box. A libgen link the CDN reports
-	// as unsynced is rejected so the chain keeps walking instead of stopping
-	// at a link this server cannot prove.
+	// The file CDN (booksdl.lc) blocks datacenter IPs and the mirror's get.php
+	// now answers browsers with a bare nginx placeholder. Resolve the signed
+	// get.php link here, following its redirect to the CDN with the app's user
+	// agent, and send the browser straight to the CDN URL so the download uses
+	// the reader's residential IP instead of the Cleat box. A libgen link the
+	// CDN reports as unsynced is rejected so the chain keeps walking instead of
+	// stopping at a link this server cannot prove.
 	var unsyncedLibgen bool
 	link, err := h.resolver.Resolve(r.Context(), md5, h.acceptForBrowser(&unsyncedLibgen))
 	if err == nil {
@@ -74,22 +75,28 @@ func (h *DownloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.writeDownloadError(w, r, err)
 }
 
-// acceptForBrowser filters resolved links the browser should not be sent to.
-// Only the libgen handshake link needs the unsynced probe — its CDN answers
-// "repositories may not be synchronized" to datacenter IPs — and a rejected
-// link sets unsyncedLibgen so the page can keep the reader on-site when no
-// other provider answers. IPFS gateways were already byte-verified by their
-// provider and do not block datacenter IPs.
-func (h *DownloadHandler) acceptForBrowser(unsyncedLibgen *bool) func(context.Context, sources.Link) bool {
-	return func(ctx context.Context, candidate sources.Link) bool {
+// acceptForBrowser filters and rewrites resolved links for the browser. Only
+// the libgen handshake link needs the probe — its mirror answers browsers with
+// a dead placeholder, so the callback follows the redirect and hands back the
+// CDN URL — and a link the mirror or CDN cannot serve sets unsyncedLibgen so
+// the page can keep the reader on-site when no other provider answers. IPFS
+// gateways were already byte-verified by their provider and do not block
+// datacenter IPs.
+func (h *DownloadHandler) acceptForBrowser(unsyncedLibgen *bool) sources.Accept {
+	return func(ctx context.Context, candidate sources.Link) (sources.Link, bool) {
 		if candidate.Provider != sources.NameLibgen {
-			return true
+			return candidate, true
 		}
-		if h.client.GetLinkUnsynced(ctx, candidate.URL) {
+		file := h.client.ResolveBrowserFile(ctx, candidate.URL)
+		if file.Unsynced {
 			*unsyncedLibgen = true
-			return false
+			return candidate, false
 		}
-		return true
+		if file.URL == "" {
+			return candidate, false
+		}
+		candidate.URL = file.URL
+		return candidate, true
 	}
 }
 

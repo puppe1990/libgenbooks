@@ -135,8 +135,8 @@ func TestChain_ResolveSkipsRejectedCandidates(t *testing.T) {
 		fakeProvider{name: "annas", urls: []string{"https://gateway.one/ipfs/CID", "https://gateway.two/ipfs/CID"}},
 	})
 
-	link, err := chain.Resolve(context.Background(), harryMD5, func(_ context.Context, candidate Link) bool {
-		return candidate.URL == "https://gateway.two/ipfs/CID"
+	link, err := chain.Resolve(context.Background(), harryMD5, func(_ context.Context, candidate Link) (Link, bool) {
+		return candidate, candidate.URL == "https://gateway.two/ipfs/CID"
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -146,12 +146,32 @@ func TestChain_ResolveSkipsRejectedCandidates(t *testing.T) {
 	}
 }
 
+func TestChain_ResolveRewritesAcceptedCandidate(t *testing.T) {
+	chain := New(&fakeFetcher{}, []Provider{
+		fakeProvider{name: "libgen", urls: []string{"https://mirror.example/get.php?key=K"}},
+	})
+
+	link, err := chain.Resolve(context.Background(), harryMD5, func(_ context.Context, candidate Link) (Link, bool) {
+		if candidate.Provider == "libgen" {
+			candidate.URL = "https://cdn.example/get.php?md5=" + harryMD5
+			return candidate, true
+		}
+		return candidate, false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link.URL != "https://cdn.example/get.php?md5="+harryMD5 {
+		t.Fatalf("URL = %q, want the rewritten CDN link", link.URL)
+	}
+}
+
 func TestChain_ResolveAllRejectedIsAnError(t *testing.T) {
 	chain := New(&fakeFetcher{}, []Provider{
 		fakeProvider{name: "libgen", urls: []string{"https://mirror.example/get.php?key=K"}},
 	})
 
-	_, err := chain.Resolve(context.Background(), harryMD5, func(context.Context, Link) bool { return false })
+	_, err := chain.Resolve(context.Background(), harryMD5, func(context.Context, Link) (Link, bool) { return Link{}, false })
 	if err == nil || !strings.Contains(err.Error(), "rejected") {
 		t.Fatalf("err = %v, want the rejection reported", err)
 	}

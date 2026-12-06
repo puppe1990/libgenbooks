@@ -46,6 +46,10 @@ func TestSearch_SendsMessageInQueryAndParsesBooks(t *testing.T) {
 
 	var gotPath, gotQuery, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/eapi/user/login" {
+			_, _ = w.Write([]byte(`{"success":1,"user":{"id":42,"remix_userkey":"KEY1"}}`))
+			return
+		}
 		gotPath = r.URL.Path
 		gotQuery = r.URL.Query().Get("message")
 		body, _ := io.ReadAll(r.Body)
@@ -54,7 +58,10 @@ func TestSearch_SendsMessageInQueryAndParsesBooks(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	books, err := New(srv.URL).Search(context.Background(), query, 1)
+	client := New(srv.URL)
+	client.Email = fakedata.Email()
+	client.Password = fakedata.Sentence()
+	books, err := client.Search(context.Background(), query, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,14 +83,110 @@ func TestSearch_SendsMessageInQueryAndParsesBooks(t *testing.T) {
 	}
 }
 
+func TestSearch_LogsInAndSendsTheSessionCookie(t *testing.T) {
+	fakedata.Seed(42)
+	title := fakedata.Title()
+	query := fakedata.Sentence()
+
+	var logins int
+	var searchCookie string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/eapi/user/login":
+			logins++
+			_, _ = w.Write([]byte(`{"success":1,"user":{"id":42,"remix_userkey":"KEY1"}}`))
+		case "/eapi/book/search":
+			searchCookie = r.Header.Get("Cookie")
+			if !strings.Contains(searchCookie, "remix_userkey=KEY1") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"success":0,"error":"Access denied"}`))
+				return
+			}
+			_, _ = w.Write(booksPayload(t, fixtureBook{ID: 1, Hash: "abc123", Title: title, Extension: "epub", Filesize: 10, MD5: "8fa84457392dcd39d561ad5c9dc30723"}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := New(srv.URL)
+	client.Email = fakedata.Email()
+	client.Password = fakedata.Sentence()
+
+	books, err := client.Search(context.Background(), query, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(books) != 1 || books[0].Title != title {
+		t.Fatalf("books = %+v, want the logged-in search's hit", books)
+	}
+	if logins != 1 {
+		t.Fatalf("logins = %d, want one login", logins)
+	}
+	if !strings.Contains(searchCookie, "remix_userid=42") {
+		t.Errorf("search cookie = %q, want the account session", searchCookie)
+	}
+}
+
+func TestSearch_ReloginsWhenTheSessionExpires(t *testing.T) {
+	fakedata.Seed(42)
+	title := fakedata.Title()
+
+	var logins, searches int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/eapi/user/login":
+			logins++
+			key := "K1"
+			if logins > 1 {
+				key = "K2"
+			}
+			_, _ = w.Write([]byte(`{"success":1,"user":{"id":7,"remix_userkey":"` + key + `"}}`))
+		case "/eapi/book/search":
+			searches++
+			if strings.Contains(r.Header.Get("Cookie"), "K1") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"success":0,"error":"Invalid credentials"}`))
+				return
+			}
+			_, _ = w.Write(booksPayload(t, fixtureBook{ID: 2, Hash: "h2", Title: title, Extension: "pdf", Filesize: 20, MD5: "m2"}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := New(srv.URL)
+	client.Email = fakedata.Email()
+	client.Password = fakedata.Sentence()
+
+	books, err := client.Search(context.Background(), title, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(books) != 1 {
+		t.Fatalf("books = %+v, want the re-logged search's hit", books)
+	}
+	if logins != 2 || searches != 2 {
+		t.Fatalf("logins/searches = %d/%d, want one relogin", logins, searches)
+	}
+}
+
 func TestSearch_SurfacesTheAPIError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/eapi/user/login" {
+			_, _ = w.Write([]byte(`{"success":1,"user":{"id":42,"remix_userkey":"KEY1"}}`))
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"success":0,"error":"Requested book not found"}`))
 	}))
 	t.Cleanup(srv.Close)
 
-	_, err := New(srv.URL).Search(context.Background(), fakedata.Sentence(), 1)
+	client := New(srv.URL)
+	client.Email = fakedata.Email()
+	client.Password = fakedata.Sentence()
+	_, err := client.Search(context.Background(), fakedata.Sentence(), 1)
 	if err == nil || !strings.Contains(err.Error(), "Requested book not found") {
 		t.Fatalf("err = %v, want the API error text", err)
 	}
@@ -189,6 +292,49 @@ func TestDownloadLink_ReloginsWhenTheSessionExpires(t *testing.T) {
 	}
 }
 
+func TestDownloadLink_ReloginsOnInvalidCredentials(t *testing.T) {
+	fakedata.Seed(42)
+	link := fakedata.URL()
+
+	var logins int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/eapi/user/login":
+			logins++
+			key := "K1"
+			if logins > 1 {
+				key = "K2"
+			}
+			_, _ = w.Write([]byte(`{"success":1,"user":{"id":7,"remix_userkey":"` + key + `"}}`))
+		case "/eapi/book/5/hash5/file":
+			if strings.Contains(r.Header.Get("Cookie"), "K1") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"success":0,"error":"Invalid credentials"}`))
+				return
+			}
+			payload, _ := json.Marshal(map[string]any{"success": 1, "file": map[string]string{"downloadLink": link}})
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := New(srv.URL)
+	client.Email = fakedata.Email()
+	client.Password = fakedata.Sentence()
+	got, err := client.DownloadLink(context.Background(), Book{ID: 5, Hash: "hash5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != link {
+		t.Fatalf("link = %q, want %q", got, link)
+	}
+	if logins != 2 {
+		t.Fatalf("logins = %d, want one relogin", logins)
+	}
+}
+
 func TestDownloadLink_WithoutCredentialsNamesTheEnvVars(t *testing.T) {
 	client := New(fakedata.URL())
 	_, err := client.DownloadLink(context.Background(), Book{ID: 1, Hash: "abc123"})
@@ -280,12 +426,19 @@ func TestQuota_RefreshesAfterADownload(t *testing.T) {
 
 func TestSearch_ReportsTheStatusWhenTheBodyIsNotJSON(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/eapi/user/login" {
+			_, _ = w.Write([]byte(`{"success":1,"user":{"id":42,"remix_userkey":"KEY1"}}`))
+			return
+		}
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte("<html><body>502 Bad Gateway</body></html>"))
 	}))
 	t.Cleanup(srv.Close)
 
-	_, err := New(srv.URL).Search(context.Background(), fakedata.Sentence(), 1)
+	client := New(srv.URL)
+	client.Email = fakedata.Email()
+	client.Password = fakedata.Sentence()
+	_, err := client.Search(context.Background(), fakedata.Sentence(), 1)
 	if err == nil || !strings.Contains(err.Error(), "502") {
 		t.Fatalf("err = %v, want the HTTP status named instead of a decode error", err)
 	}

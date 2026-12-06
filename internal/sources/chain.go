@@ -85,11 +85,16 @@ func (c *Chain) fetchFromProvider(ctx context.Context, provider Provider, md5, w
 	return libgen.Result{}, fmt.Errorf("%s: %w", provider.Name(), errors.Join(failures...))
 }
 
+// Accept approves a candidate link and may rewrite it — the web handler swaps
+// a mirror's get.php link for the file CDN URL a browser can actually fetch.
+// Returning false rejects the candidate so the chain keeps walking.
+type Accept func(context.Context, Link) (Link, bool)
+
 // Resolve returns the first candidate file URL the accept callback approves,
 // walking every candidate of every provider. Callers use accept to reject a
 // link the browser cannot use (an unsynced file CDN, for instance) so the
 // chain keeps walking; nil accepts every candidate.
-func (c *Chain) Resolve(ctx context.Context, md5 string, accept func(context.Context, Link) bool) (Link, error) {
+func (c *Chain) Resolve(ctx context.Context, md5 string, accept Accept) (Link, error) {
 	md5 = strings.ToLower(strings.TrimSpace(md5))
 	if md5 == "" {
 		return Link{}, fmt.Errorf("sources: resolve needs an md5, got none")
@@ -104,8 +109,12 @@ func (c *Chain) Resolve(ctx context.Context, md5 string, accept func(context.Con
 		}
 		for _, rawURL := range urls {
 			link := Link{Provider: provider.Name(), URL: rawURL}
-			if accept == nil || accept(ctx, link) {
+			if accept == nil {
 				return link, nil
+			}
+			accepted, ok := accept(ctx, link)
+			if ok {
+				return accepted, nil
 			}
 			failures = append(failures, fmt.Errorf("%s: rejected %s", provider.Name(), rawURL))
 		}

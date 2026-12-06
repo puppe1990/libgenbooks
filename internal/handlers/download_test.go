@@ -101,6 +101,50 @@ func TestDownloadHandler_RedirectsToHandshakeLink(t *testing.T) {
 	}
 }
 
+func TestDownloadHandler_RedirectsToResolvedCDNURL(t *testing.T) {
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="clean-code.pdf"`)
+		_, _ = w.Write([]byte("PDFDATA"))
+	}))
+	t.Cleanup(cdn.Close)
+
+	// get.php answers browsers with a dead nginx placeholder; only the app's
+	// user agent gets the redirect to the CDN.
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ads.php":
+			_, _ = w.Write([]byte(`<a href="get.php?md5=184c16eae281bf2ebea72eb6d7aa6f6d&key=KEY123">GET</a>`))
+		case "/get.php":
+			if strings.HasPrefix(r.UserAgent(), "Mozilla/") {
+				w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+				_, _ = w.Write([]byte("<!DOCTYPE html><title>Welcome to nginx!</title>"))
+				return
+			}
+			http.Redirect(w, r, cdn.URL+"/get.php?md5=184c16eae281bf2ebea72eb6d7aa6f6d&key=KEY123", http.StatusTemporaryRedirect)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mirror.Close)
+
+	h := newDownloadHandler(t, mirror.URL)
+	req := session.WithUserID(httptest.NewRequest(http.MethodGet, "/download?md5=184c16eae281bf2ebea72eb6d7aa6f6d&title=Clean+Code&ext=pdf", nil), 1)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302; body = %q", rr.Code, rr.Body.String())
+	}
+	want := cdn.URL + "/get.php?md5=184c16eae281bf2ebea72eb6d7aa6f6d&key=KEY123"
+	if got := rr.Header().Get("Location"); got != want {
+		t.Fatalf("Location = %q, want the resolved CDN URL %q", got, want)
+	}
+	if strings.Contains(rr.Body.String(), "PDFDATA") {
+		t.Fatal("app response contained the file body; the browser must fetch the CDN")
+	}
+}
+
 func TestDownloadHandler_HandshakeFailureRedirectsToAdsPage(t *testing.T) {
 	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "down", http.StatusInternalServerError)

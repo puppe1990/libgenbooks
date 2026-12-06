@@ -91,6 +91,32 @@ var quotaPhrases = []string{
 	"wait until tomorrow",
 }
 
+// authPhrases match the API's wordings when the session is missing or expired:
+// search walls anonymous calls as "Access denied", while the file endpoint
+// calls a stale key "Invalid credentials". The match stays narrow so a false
+// positive never triggers a pointless relogin.
+var authPhrases = []string{
+	"please login",
+	"invalid credentials",
+	"access denied",
+}
+
+func authFailure(message string) bool {
+	lower := strings.ToLower(message)
+	for _, phrase := range authPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// cookie renders the session cookie both endpoints authenticate with; the
+// file endpoint rejects a Bearer token.
+func (s session) cookie() string {
+	return fmt.Sprintf("remix_userid=%d; remix_userkey=%s", s.userID, s.userKey)
+}
+
 func quotaExhausted(message string) bool {
 	lower := strings.ToLower(message)
 	for _, phrase := range quotaPhrases {
@@ -114,7 +140,9 @@ func New(baseURL string) *Client {
 }
 
 // Search finds books by title or author. The query rides in the URL
-// (?message=); the body only carries the page. This endpoint is public.
+// (?message=); the body only carries the page. The API now walls search behind
+// the account too (an anonymous call answers "Access denied"), so the client
+// logs in and sends the session cookie, relogging once when the key expired.
 func (c *Client) Search(ctx context.Context, query string, page int) ([]Book, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -123,12 +151,25 @@ func (c *Client) Search(ctx context.Context, query string, page int) ([]Book, er
 	if page < 1 {
 		page = 1
 	}
+	books, err := c.search(ctx, query, page)
+	if err == nil || !errors.Is(err, errPleaseLogin) {
+		return books, err
+	}
+	c.forgetSession()
+	return c.search(ctx, query, page)
+}
+
+func (c *Client) search(ctx context.Context, query string, page int) ([]Book, error) {
 	body, err := json.Marshal(map[string]int{"page": page})
 	if err != nil {
 		return nil, fmt.Errorf("zlibrary: encode search body: %w", err)
 	}
+	session, err := c.sessionFor(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rawURL := fmt.Sprintf("%s/eapi/book/search?message=%s", c.BaseURL, url.QueryEscape(query))
-	payload, err := c.do(ctx, http.MethodPost, rawURL, "application/json", body, nil)
+	payload, err := c.do(ctx, http.MethodPost, rawURL, "application/json", body, map[string]string{"Cookie": session.cookie()})
 	if err != nil {
 		return nil, err
 	}
@@ -141,6 +182,9 @@ func (c *Client) Search(ctx context.Context, query string, page int) ([]Book, er
 		return nil, fmt.Errorf("zlibrary: decode search response: %w", err)
 	}
 	if response.Success != 1 {
+		if authFailure(response.Error) {
+			return nil, errPleaseLogin
+		}
 		return nil, apiFailure("search", response.Error)
 	}
 	if response.Books == nil {
@@ -196,8 +240,7 @@ func (c *Client) fileLink(ctx context.Context, book Book) (string, error) {
 		return "", err
 	}
 	rawURL := fmt.Sprintf("%s/eapi/book/%d/%s/file", c.BaseURL, book.ID, url.PathEscape(book.Hash))
-	cookie := fmt.Sprintf("remix_userid=%d; remix_userkey=%s", session.userID, session.userKey)
-	payload, err := c.do(ctx, http.MethodGet, rawURL, "", nil, map[string]string{"Cookie": cookie})
+	payload, err := c.do(ctx, http.MethodGet, rawURL, "", nil, map[string]string{"Cookie": session.cookie()})
 	if err != nil {
 		return "", err
 	}
@@ -212,11 +255,10 @@ func (c *Client) fileLink(ctx context.Context, book Book) (string, error) {
 		return "", fmt.Errorf("zlibrary: decode file response: %w", err)
 	}
 	if response.Success != 1 {
-		lower := strings.ToLower(response.Error)
-		if strings.Contains(lower, "please login") {
+		if authFailure(response.Error) {
 			return "", errPleaseLogin
 		}
-		if quotaExhausted(lower) {
+		if quotaExhausted(response.Error) {
 			return "", fmt.Errorf("%w: %s", ErrQuotaExhausted, strings.TrimSpace(response.Error))
 		}
 		return "", apiFailure("file", response.Error)
