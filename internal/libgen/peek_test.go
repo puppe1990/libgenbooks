@@ -157,7 +157,7 @@ func TestUnsyncedCDNResponse(t *testing.T) {
 	}
 }
 
-func TestGetLinkUnsynced_IgnoresOffTopicBody(t *testing.T) {
+func TestUnsyncedCDNResponse_IgnoresOffTopicBody(t *testing.T) {
 	// sanity: the helper is status+content-type, so a 200 HTML ads page is not unsynced
 	if unsyncedCDNResponse(200, "text/html") {
 		t.Fatal("200 HTML must not count as an unsynced file CDN")
